@@ -1,0 +1,81 @@
+[project]
+name = "assignment-e8797b"
+version = "0.1.0"
+description = "ETL pipeline to standardize lead data, integrate with a REST enrichment service, and calculate projected revenue."
+readme = "README.md"
+authors = [{ name = "Vipin Kumar", email = "krvipin15@tutamail.com" }]
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[dependency-groups]
+dev = ["pre-commit>=4.7.0", "ruff>=0.17.6", "ty>=0.0.112"]
+
+[tool.ty.environment]
+python = ".venv"
+python-platform = "linux"
+python-version = "3.12"
+root = ["."]
+
+[tool.ty.terminal]
+output-format = "concise"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src"]
+
+[tool.ruff.lint]
+select = [
+    "A",    # flake8-builtins
+    "ARG",  # flake8-unused-arguments
+    "B",    # flake8-bugbear
+    "BLE",  # Blind except
+    "C4",   # flake8-comprehensions
+    "D",    # docstrings
+    "DTZ",  # flake8-datetimez
+    "E",    # pycodestyle errors
+    "ERA",  # eradicate (commented-out code)
+    "F",    # pyflakes
+    "FBT",  # Boolean traps
+    "G",    # Logging format
+    "I",    # isort
+    "N",    # pep8-naming
+    "PERF", # perflint
+    "PL",   # pylint
+    "PTH",  # flake8-use-pathlib
+    "RET",  # flake8-return
+    "RUF",  # Ruff-specific rules
+    "S",    # flake8-bandit (basic security)
+    "SIM",  # flake8-simplify
+    "T20",  # flake8-print
+    "UP",   # pyupgrade
+    "W",    # pycodestyle warnings
+]
+ignore = [
+    "E501",    # line too long
+    "PLR0912", # too many branches
+    "PLR0913", # too many arguments
+    "S311",    # pseudo-random generator
+    "N803",    # argument name lowercase
+    "N806",    # variable name lowercase
+    "N815",    # variable in class scope mixedCase
+]
+
+[tool.ruff.lint.per-file-ignores]
+"notebooks/*.ipynb" = ["T201"]
+
+[tool.ruff.format]
+docstring-code-format = true
+indent-style = "space"
+quote-style = "double"
+skip-magic-trailing-comma = false
+
+[tool.ruff.lint.isort]
+known-first-party = ["src"]
+combine-as-imports = true
+
+[tool.ruff.lint.pydocstyle]
+convention = "numpy"
+
+[tool.ruff.lint.pylint]
+max-statements = 60
