@@ -5,10 +5,7 @@ description = "ETL pipeline to standardize lead data, integrate with a REST enri
 readme = "README.md"
 authors = [{ name = "Vipin Kumar", email = "krvipin15@tutamail.com" }]
 requires-python = ">=3.12,<3.13"
-dependencies = [
-    "loguru>=0.8.0",
-    "pandas>=3.1.1",
-]
+dependencies = ["loguru>=0.8.0", "orjson>=3.13.0", "pandas>=3.1.1"]
 
 [dependency-groups]
 dev = ["ipykernel>=7.4.0", "pre-commit>=4.7.0", "ruff>=0.17.6", "ty>=0.0.112"]
@@ -111,4 +108,4 @@ combine-as-imports = true
 convention = "numpy"
 
 [tool.ruff.lint.pylint]
-max-statements = 60
+max-statements = 70
