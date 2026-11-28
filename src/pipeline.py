@@ -1,17 +1,36 @@
 """Data Cleaning Pipeline.
 
-This module provides a pipeline for cleaning and normalizing data.
+This module cleans the leads from leads_raw.csv, then writes to
+leads_clean.csv and removed.csv. Enrichment results are cached
+in enrich_cache.json to avoid repeat API calls on subsequent runs.
+
+Run python3 pipeline.py after starting server.py.
 """
 
+import json
 import re
+import time
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 import numpy as np
 import pandas as pd
 from loguru import logger
 
 # Define the constants
+REMOVED_ROWS = []
+API = "http://127.0.0.1:8080"
+MAX_PHONE_DIGITS = 10
+CUTOFF = "2026-11-01"
+KM_TO_MI = 0.621371
+ENRICH_COLS = [
+    "company_type",
+    "risk_score",
+    "last_seen",
+]
 COLS = [
     "id",
     "name",
@@ -24,10 +43,11 @@ COLS = [
     "move_date",
     "source",
     "miles",
+    "company_type",
+    "risk_score",
+    "last_seen",
+    "flag",
 ]
-MAX_PHONE_DIGITS = 10
-CUTOFF = "2026-11-01"
-KM_TO_MI = 0.621371
 DATE_FORMATS = [
     "%Y-%m-%d",
     "%Y/%m/%d",
@@ -108,10 +128,38 @@ STATES = {
 }
 
 
+def _drop(rows: pd.DataFrame, reason: str, survivor: pd.Series | None = None) -> None:
+    """
+    Drop the specified rows from the DataFrame and add them to the removed rows list.
+
+    Parameters
+    ----------
+    rows : pd.DataFrame
+        The DataFrame containing the rows to be dropped.
+    reason : str
+        The reason for dropping the rows.
+    survivor : pd.Series | None, optional
+        The ID of the surviving row, if applicable.
+    """
+    for idx, series in rows.iterrows():
+        REMOVED_ROWS.append(
+            {
+                "id": series["id"],
+                "name": series["name"],
+                "email": series["email"],
+                "reason": reason,
+                "survivor_id": "" if survivor is None else survivor[idx],
+            }
+        )
+
+
 def _normalize_name(value: str) -> str | float:
-    """Normalize the name by capitalizing each part of the name."""
+    """Normalize the name column.
+
+    It converts the names to title case and handle comma-separated names.
+    Example: "DOE, John" -> "John Doe", "jane smith" -> "Jane Smith"
+    """
     if pd.isna(value):
-        logger.warning("Name is null")
         return np.nan
 
     if "," in value:
@@ -122,9 +170,13 @@ def _normalize_name(value: str) -> str | float:
 
 
 def _normalize_email(value: str) -> str | float:
-    """Normalize the email by converting it to lowercase and ensuring it has a domain."""
+    """Normalize the email column.
+
+    It converts the email to lowercase and ensures it has a domain.
+    Example: "JOHN.DOE@EXAMPLE.COM" -> "john.doe@example.com",
+    "john.doeexample.com" -> "john.doe@example.com"
+    """
     if pd.isna(value):
-        logger.warning("Email is null")
         return np.nan
 
     value = value.strip().lower()
@@ -136,49 +188,64 @@ def _normalize_email(value: str) -> str | float:
 
 
 def _normalize_phone(value: str) -> str | float:
-    """Normalize the phone number by removing non-digit characters and formatting it."""
+    """Normalize the phone number column.
+
+    It removes non-digit characters and formats it.
+    Example: "(123) 456-7890" -> "+11234567890",
+    "123.456.7890" -> "+11234567890"
+    """
     if pd.isna(value):
-        logger.warning("Phone is null")
         return np.nan
 
-    value = value.strip()
+    digits = re.sub(r"\D", "", str(value))
 
-    if "+1 " in value:
-        value = value.replace("+1 ", "")
+    if len(digits) == MAX_PHONE_DIGITS + 1 and digits.startswith("1"):
+        digits = digits[1:]
 
-    value = re.sub(r"\D", "", value)
-
-    if len(value) != MAX_PHONE_DIGITS:
+    if len(digits) != MAX_PHONE_DIGITS:
         return np.nan
 
-    return "+1" + value
+    return f"+1{digits}"
 
 
 def _normalize_state(value: str) -> str | float:
-    """Normalize the state by converting it to its two-letter abbreviation."""
+    """Normalize the state column.
+
+    It converts the state to its two-letter abbreviation
+    and handles case insensitivity.
+    Example: "California" -> "CA", "ca" -> "CA"
+    """
     if pd.isna(value):
-        logger.warning("State is null")
         return np.nan
 
     value = value.strip().upper()
     state_abb = {name.lower(): abbr for abbr, name in STATES.items()}
+
     return value if value in STATES else state_abb.get(value.lower(), value.upper())
 
 
 def _normalize_pet(value: str) -> tuple[str | float, int | float]:
-    """Normalize the pet by converting it to a standard format and returning its count."""
+    """Normalize the pet column.
+
+    It converts the pet to a standard format and returning its count.
+    Example: "Dog" -> ("Dog", 1), "2 Dogs" -> ("Dog", 2)
+    """
     if pd.isna(value):
-        logger.warning("Pet is null")
         return np.nan, np.nan
 
     text = str(value).strip().title().split("--", 1)[0].strip()
+
     return PET_MAP.get(text, (text, 1))
 
 
 def _normalize_move_date(value: str) -> str | float:
-    """Normalize the move date by converting it to the format YYYY-MM-DD."""
+    """Normalize the move date column.
+
+    It converts all the date to the format YYYY-MM-DD.
+    Example: "2026/11/01" -> "2026-11-01",
+    "Nov 1 2026" -> "2026-11-01"
+    """
     if pd.isna(value):
-        logger.warning("Move date is null")
         return np.nan
 
     for fmt in DATE_FORMATS:
@@ -187,26 +254,32 @@ def _normalize_move_date(value: str) -> str | float:
         except ValueError:
             pass
 
-    logger.warning("Unable to parse move date")
     return np.nan
 
 
 def _normalize_source(value) -> str | float:
-    """Normalize the source by mapping known variations to a standard format."""
+    """Normalize the source column.
+
+    It maps known variations to a standard format.
+    Example: "fb" -> "Facebook",
+    "citizen shipper" -> "CitizenShipper"
+    """
     if pd.isna(value):
-        logger.warning("Source is null")
         return np.nan
 
-    key: str = value.strip().casefold()
-    return KNOWN_SOURCE.get(key, value.strip().title())
+    return KNOWN_SOURCE.get(value.strip().casefold(), value.strip().title())
+
+
+def _add_flag(df: pd.DataFrame, mask: pd.Series, text: str) -> None:
+    """Add a flag to the DataFrame based on the given mask and text."""
+    df.loc[mask, "flag"] = (df.loc[mask, "flag"] + ";" + text).str.strip(";")
 
 
 class DataPipeline:
-    """Data cleaning pipeline.
+    """Automated Data Cleaning Pipeline.
 
-    This class provides methods to load raw data, clean it by
-    removing null and junk rows, and normalize the data according
-    to specific rules.
+    Load raw leads, normalize and validate records, remove duplicates, enrich
+    valid leads, and write the cleaned and removed records to CSV files.
     """
 
     def __init__(
@@ -214,6 +287,7 @@ class DataPipeline:
         raw_path: Path | str,
         processed_path: Path | str,
         removed_path: Path | str,
+        cache_path: Path | str,
         logs_path: Path | str,
     ) -> None:
         """Initialize the DataPipeline with the required paths.
@@ -226,12 +300,15 @@ class DataPipeline:
             The path where the processed data CSV file will be saved.
         removed_path : Path | str
             The path where the removed data CSV file will be saved.
+        cache_path : Path | str
+            The path where the enrichment cache will be saved.
         logs_path : Path | str
             The path where the log file will be saved.
         """
         self.raw_path = Path(raw_path)
         self.processed_path = Path(processed_path)
         self.removed_path = Path(removed_path)
+        self.cache_path = Path(cache_path)
         self.logger = logger
         logger.add(Path(logs_path), level="INFO", mode="w")
 
@@ -263,7 +340,7 @@ class DataPipeline:
 
         try:
             logger.info(f"Loading raw data from {self.raw_path}")
-            return pd.read_csv(self.raw_path, dtype=str, low_memory=False)
+            return pd.read_csv(self.raw_path, dtype=str)
         except Exception as e:
             logger.error(f"Error loading raw data from {self.raw_path}: {e}")
             raise
@@ -308,33 +385,89 @@ class DataPipeline:
             logger.error(f"Error writing removed data to {self.removed_path}: {e}")
             raise
 
+    def enrich(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Enrich the DataFrame with additional information from the API.
+
+        Parameters
+        ----------
+            df : pd.DataFrame
+                The DataFrame to be enriched.
+
+        Returns
+        -------
+            pd.DataFrame
+                The enriched DataFrame.
+        """
+        # Load the cache if it exists
+        cache: dict[str, dict] = (
+            json.loads(self.cache_path.read_text()) if self.cache_path.exists() else {}
+        )
+
+        # Determine which emails need to be enriched
+        to_enrich: list[str] = [
+            email for email in dict.fromkeys(df["email"].dropna()) if email not in cache
+        ]
+        logger.info(f"Starting enrichment: {len(df)} rows, {len(to_enrich)} uncached addresses")
+
+        for i in range(0, len(to_enrich), 20):
+            joined = ",".join(to_enrich[i : i + 20])
+            success = False
+
+            for _ in range(5):
+                time.sleep(2.2)
+
+                try:
+                    # Make the API request
+                    req = Request(  # noqa: S310
+                        f"{API}/batch?" + urlencode({"emails": joined, "addrs": joined}),
+                        headers={"X-Api-Version": "2"},
+                    )
+
+                    # Process the API response
+                    with urlopen(req, timeout=30) as response:  # noqa: S310
+                        results = json.load(response)["results"]
+
+                    cache.update(
+                        {
+                            result["email"]: {col: result.get(col) for col in ENRICH_COLS}
+                            for result in results
+                        }
+                    )
+
+                    self.cache_path.write_text(json.dumps(cache))
+                    success = True
+                    break
+
+                except HTTPError as e:
+                    if 500 <= e.code < 600:
+                        logger.warning(
+                            f"Transient HTTP {e.code} on batch {i // 20 + 1}, retrying..."
+                        )
+                        continue
+
+                    logger.error(f"Enrichment failed on batch {i // 20 + 1}: {e}")
+                    break
+
+            if not success:
+                logger.warning(f"Batch {i // 20 + 1} remains unenriched.")
+                break
+
+        for c in ENRICH_COLS:
+            df[c] = df["email"].map(lambda e, c=c: cache.get(e, {}).get(c))
+
+        _add_flag(df, ~df["email"].isin(cache), "not_enriched")
+        _add_flag(df, df["company_type"].eq("unknown"), "enrich_unknown")
+        _add_flag(df, df["last_seen"].fillna("") > time.strftime("%Y-%m-%d"), "last_seen_in_future")
+
+        remaining: int = (~df["email"].isin(cache)).sum()
+        logger.info(f"Enrichment complete: {len(df)} rows, {remaining} still uncached")
+
+        return df
+
     def process_data(self) -> None:
         """Process the raw data by removing null and junk rows, and normalizing the data."""
-        removed_rows = []
-
-        def drop(rows: pd.DataFrame, reason: str, survivor=None) -> None:
-            """
-            Drop the specified rows from the DataFrame and add them to the removed rows list.
-
-            Parameters
-            ----------
-            rows : pd.DataFrame
-                The DataFrame containing the rows to be dropped.
-            reason : str
-                The reason for dropping the rows.
-            survivor : str, optional
-                The ID of the surviving row, if applicable.
-            """
-            for _, series in rows.iterrows():
-                removed_rows.append(
-                    {
-                        "id": series["id"],
-                        "name": series["name"],
-                        "email": series["email"],
-                        "reason": reason,
-                        "survivor_id": survivor if survivor is not None else "",
-                    }
-                )
+        # Clear the removed rows list at the start of processing
+        REMOVED_ROWS.clear()
 
         try:
             # Read the raw dataset from the specified path
@@ -344,7 +477,7 @@ class DataPipeline:
 
             # Identify null rows
             null_rows: pd.DataFrame = df[df.drop(columns=["id"]).isna().all(axis=1)].copy()
-            drop(null_rows, "all fields except id are null")
+            _drop(null_rows, "all fields except id are null")
             logger.info(f"Identified {null_rows.shape[0]} rows with all values as NaN")
 
             # Identify junk rows
@@ -356,12 +489,14 @@ class DataPipeline:
                     regex=True,
                 )
             ].copy()
-            drop(junk_rows, "contains junk in all columns")
+            _drop(junk_rows, "contains junk in all columns")
             logger.info(f"Identified {junk_rows.shape[0]} rows with junk in all columns")
 
             # Remove the identified junk and null rows
-            rows_to_remove = null_rows.index.union(junk_rows.index)
-            df = df.drop(index=rows_to_remove).copy()
+            df = df.drop(index=null_rows.index.union(junk_rows.index)).copy()
+
+            # Add a flag column
+            df["flag"] = ""
 
             # Normalize the "name" column
             df["name"] = df["name"].apply(_normalize_name)
@@ -369,21 +504,37 @@ class DataPipeline:
             # Normalize the "email" column
             df["email"] = df["email"].apply(_normalize_email)
 
+            # Remove leads without a usable email address.
+            invalid_email: pd.Series = ~df["email"].str.fullmatch(
+                r"[^@\s]+@[^@\s]+\.[^@\s]+", na=False
+            )
+            if invalid_email.any():
+                _drop(df.loc[invalid_email], "invalid email address")
+                df = df.drop(index=df.index[invalid_email]).copy()
+
             # Normalize the "phone" column
             df["phone"] = df["phone"].apply(_normalize_phone)
 
             # Remove invalid phone numbers
-            invalid_999_area: pd.DataFrame = df[df["phone"].str.startswith("+1999", na=False)]
-            drop(invalid_999_area, "contains invalid 999 area code")
-            df = df.drop(index=invalid_999_area.index).copy()
-            logger.info(f"Removed {invalid_999_area.shape[0]} rows with invalid 999 area codes")
+            invalid_phone: pd.DataFrame = df[df["phone"].str.startswith("+1999", na=False)]
+            _drop(invalid_phone, "contains invalid 999 area code")
+            df = df.drop(index=invalid_phone.index).copy()
+            logger.info(f"Removed {invalid_phone.shape[0]} rows with invalid 999 area codes")
+
+            # Flag rows where the phone number does not have exactly 10 digits
+            digits: pd.Series = df["phone"].astype("string").str.replace(r"\D", "", regex=True)
+            mask: pd.Series = digits.str.len().ne(11)
+            _add_flag(df, mask, "not_10_digits_phone")
 
             # Normalize the "city" column
             df["city"] = df["city"].str.strip()
-            logger.info("Removed leading and trailing whitespace from the 'city' column if any")
 
             # Normalize the "state" column
             df["state"] = df["state"].apply(_normalize_state)
+
+            # Flag rows where the state is not in the known STATES list
+            mask: pd.Series = ~df["state"].isin(STATES)
+            _add_flag(df, mask, "unknown_state")
 
             # Normalize the "pet" column and create "pet_count" column
             df[["pet", "pet_count"]] = pd.DataFrame(
@@ -391,18 +542,22 @@ class DataPipeline:
                 index=df.index,
             )
             df["pet_count"] = df["pet_count"].astype("Int64")
-            df: pd.DataFrame = df[COLS]
+
+            # Flag rows where the "pet" field had extra text after "--"
+            _add_flag(
+                df,
+                raw_df.loc[df.index, "pet"].str.contains("--", na=False),
+                "pet_field_had_extra_text",
+            )
 
             # Normalize the "move_date" column
             df["move_date"] = df["move_date"].apply(_normalize_move_date)
 
             # Identify and remove rows with dates before 2026-11-01
-            valid_dates: pd.Series = df["move_date"].notna()
-            before_cutoff: pd.DataFrame = df[valid_dates & (df["move_date"] < CUTOFF)].copy()
-            if before_cutoff.shape[0] > 0:
-                drop(before_cutoff, "contains dates before 2026-11-01")
-                df = df.drop(index=before_cutoff.index).copy()
-                logger.info(f"Removed {before_cutoff.shape[0]} rows with dates before 2026-11-01")
+            invalid_dates: pd.Series = df["move_date"].isna() | df["move_date"].lt(CUTOFF)
+            if invalid_dates.any():
+                _drop(df.loc[invalid_dates], "missing, invalid, or before cutoff move date")
+                df = df.drop(index=df.index[invalid_dates]).copy()
 
             # Normalize the "source" column
             df["source"] = df["source"].apply(_normalize_source)
@@ -414,18 +569,57 @@ class DataPipeline:
             df["miles"] = df["miles"].round(2)
 
             # Identify and remove duplicated rows
-            duplicated_rows: pd.DataFrame = df[df.drop("id", axis=1).duplicated(keep="first")]
-            if duplicated_rows.shape[0] > 0:
-                drop(duplicated_rows, "contains duplicate rows")
-                df = df.drop(index=duplicated_rows.index).copy()
-                logger.info(f"Removed {duplicated_rows.shape[0]} rows with duplicate values")
+            dedup_cols = [col for col in df.columns if col not in {"id", "flag"}]
+            duplicate_mask = df.duplicated(subset=dedup_cols, keep="first")
+            survivor_ids: pd.Series = df.groupby(dedup_cols, dropna=False)["id"].transform("first")
+            duplicated_rows: pd.DataFrame = df.loc[duplicate_mask]
+
+            if not duplicated_rows.empty:
+                _drop(
+                    duplicated_rows,
+                    "contains duplicate rows",
+                    survivor=survivor_ids.loc[duplicate_mask],
+                )
+                df: pd.DataFrame = df.loc[~duplicate_mask].copy()
+                logger.info(f"Removed {len(duplicated_rows)} exact duplicate rows")
+
+            # Flag potential duplicate people for manual review.
+            identity_cols = ["name", "city", "state"]
+            has_identity: pd.Series = df[identity_cols].notna().all(axis=1)
+            possible_duplicates: pd.Series = has_identity & df.duplicated(
+                subset=identity_cols, keep=False
+            )
+            _add_flag(
+                df,
+                possible_duplicates,
+                "possible_duplicate_review",
+            )
+
+            # Enrich the data
+            df = self.enrich(df)
+
+            # Calculate the expected revenue
+            ind: pd.DataFrame = df[df["company_type"].eq("individual")]
+            incomplete: pd.Series = ind["miles"].isna() | ind["pet_count"].isna()
+            logger.warning(f"Individual leads missing mileage or pet count: {incomplete.sum()}")
+
+            revenue_ready: pd.DataFrame = ind.loc[~incomplete]
+            rev: float = round(
+                (revenue_ready["miles"] * 1.10 * revenue_ready["pet_count"].astype(float)).sum(), 2
+            )
+            logger.info(f"UNIQUE_VALID_LEADS: {len(df)}")
+            logger.info(f"EXPECTED_REVENUE_USD: {rev:.2f} ({len(ind)} individuals)")
 
             # Write the removed rows to the removed data file
-            if removed_rows:
-                self.write_removed_data(pd.DataFrame(removed_rows))
+            self.write_removed_data(
+                pd.DataFrame(
+                    REMOVED_ROWS,
+                    columns=["id", "name", "email", "reason", "survivor_id"],
+                )
+            )
 
             # Write the processed data to the processed data file
-            self.write_processed_data(df)
+            self.write_processed_data(df[COLS])
 
         except Exception as e:
             logger.error(f"Data processing failed: {e}")
@@ -437,5 +631,6 @@ if __name__ == "__main__":
         raw_path="data/raw/leads_raw.csv",
         processed_path="data/processed/leads_clean.csv",
         removed_path="data/processed/removed.csv",
+        cache_path="data/enrich_cache.json",
         logs_path="logs/pipeline.log",
     ).process_data()

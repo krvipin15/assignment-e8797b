@@ -93,6 +93,7 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "notebooks/*.ipynb" = ["T201", "PLR2004"]
 "src/server.py" = ["PLR2004"]
+"src/pipeline.py" = ["PLR2004"]
 
 [tool.ruff.format]
 docstring-code-format = true
