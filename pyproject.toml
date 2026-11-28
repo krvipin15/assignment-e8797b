@@ -5,10 +5,13 @@ description = "ETL pipeline to standardize lead data, integrate with a REST enri
 readme = "README.md"
 authors = [{ name = "Vipin Kumar", email = "krvipin15@tutamail.com" }]
 requires-python = ">=3.12,<3.13"
-dependencies = []
+dependencies = [
+    "loguru>=0.8.0",
+    "pandas>=3.1.1",
+]
 
 [dependency-groups]
-dev = ["pre-commit>=4.7.0", "ruff>=0.17.6", "ty>=0.0.112"]
+dev = ["ipykernel>=7.4.0", "pre-commit>=4.7.0", "ruff>=0.17.6", "ty>=0.0.112"]
 
 [tool.ty.environment]
 python = ".venv"
@@ -21,8 +24,37 @@ output-format = "concise"
 
 [tool.ruff]
 line-length = 100
+indent-width = 4
 target-version = "py312"
 src = ["src"]
+exclude = [
+    ".bzr",
+    ".direnv",
+    ".eggs",
+    ".git",
+    ".git-rewrite",
+    ".hg",
+    ".ipynb_checkpoints",
+    ".mypy_cache",
+    ".nox",
+    ".pants.d",
+    ".pyenv",
+    ".pytest_cache",
+    ".pytype",
+    ".ruff_cache",
+    ".svn",
+    ".tox",
+    ".venv",
+    ".vscode",
+    "__pypackages__",
+    "_build",
+    "buck-out",
+    "build",
+    "dist",
+    "node_modules",
+    "site-packages",
+    "venv",
+]
 
 [tool.ruff.lint]
 select = [
@@ -62,7 +94,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"notebooks/*.ipynb" = ["T201"]
+"notebooks/*.ipynb" = ["T201", "PLR2004"]
 "src/server.py" = ["PLR2004"]
 
 [tool.ruff.format]
